@@ -7,7 +7,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 
-from app.api.dependencies import EngineContainer, get_engine
+from app.api.dependencies import EngineContainer, get_engine, require_admin_api_key
 from app.api.schemas.admin import (
     FailedEventOut,
     FailedEventsResponse,
@@ -18,7 +18,7 @@ from app.api.schemas.admin import (
 from app.indexing.tokenizer import tokenize_batch_worker
 from app.storage.database import DatabaseUnavailableError
 
-router = APIRouter(prefix="/admin")
+router = APIRouter(prefix="/admin", dependencies=[Depends(require_admin_api_key)])
 
 
 def _parallel_tokenize(

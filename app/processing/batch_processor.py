@@ -163,10 +163,12 @@ class BatchProcessor:
             )
             source_items.append(item)
 
-        # Step 6: Atomic persistent commit + in-memory inverted index update.
+        # Step 6: Atomic persistent commit + in-memory inverted index update under write lock.
         t_db = time.perf_counter()
         try:
-            committed, new_gen = await self.repository.commit_indexed_batch(prepared)
+            committed, new_gen = await self.repository.commit_indexed_batch(
+                prepared, index=self.index
+            )
             self.metrics.record_db_write_latency((time.perf_counter() - t_db) * 1000.0)
         except DatabaseUnavailableError as exc:
             self.metrics.record_db_write_latency((time.perf_counter() - t_db) * 1000.0)
@@ -179,10 +181,6 @@ class BatchProcessor:
             return 0
 
         if committed:
-            await asyncio.to_thread(
-                self.index.add_tokenized_batch,
-                [(c.doc_id, c.term_positions) for c in committed],
-            )
             if self._on_index_generation is not None:
                 self._on_index_generation(new_gen)
 

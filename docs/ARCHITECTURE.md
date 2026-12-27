@@ -18,7 +18,7 @@ HTTP Producers ──▶ FastAPI + asyncio Ingestion (Validator + Deduplication)
                  3. Positional tokenization
                  4. Structured metadata extraction
                  5. Segment & posting preparation
-                 6. Atomic SQLite Transaction (logs=INDEXED, index_segments, services, generation++)
+                 6. Atomic SQLite Transaction + In-Memory Index Update (under write lock)
                          │
                          ├──▶ In-Memory Positional InvertedIndex (array('I') + RLock)
                          └──▶ SearchCache Generation Bump (O(1) invalidation)
@@ -30,17 +30,19 @@ HTTP Producers ──▶ FastAPI + asyncio Ingestion (Validator + Deduplication)
 
 | Component | Mechanism | Why Selected |
 |---|---|---|
-| **HTTP API & Queue** | `asyncio` single event loop | Network I/O bound; avoids thread-per-connection overhead and allows zero-lock cooperative queue reservation (`BoundedLogQueue`). |
-| **SQLite Writes** | `asyncio.Lock` + `asyncio.to_thread` serialized writer | SQLite supports one writer at a time even in WAL mode. Serializing writes in a dedicated worker thread avoids blocking the event loop and eliminates `SQLITE_BUSY` contention across workers. |
+| **HTTP API & Queue** | `asyncio` single event loop | Network I/O bound; avoids thread-per-connection overhead and enables cooperative slot reservation (`BoundedLogQueue`). |
+| **SQLite Writes & Index Updates** | `asyncio.Lock` + `asyncio.to_thread` serialized writer | SQLite allows one writer at a time even in WAL mode. Serializing SQLite writes and in-memory `InvertedIndex` updates under `_async_write_lock` prevents `SQLITE_BUSY` errors and keeps disk and memory synchronized during `/api/v1/admin/reindex`. |
 | **SQLite Reads** | Separate WAL `query_only=ON` reader connection via `asyncio.to_thread` | Allows concurrent reads (`GET /logs/{id}`, `GET /search`) alongside write preparation without blocking the event loop. |
 | **Inverted Index** | Pure-Python `array('I')` positional structures + `threading.RLock` | Compact 12-bytes/posting storage; queried via `asyncio.to_thread` during search without blocking ingestion. |
-| **CPU Offloading (`ProcessPoolExecutor`)** | Opt-in via `LOG_ENGINE_PROCESS_POOL_THRESHOLD` (default `0` / disabled) | Empirically benchmarked on Windows `spawn` (`benchmarks/run_benchmarks.py`): pickling `dict[str, list[int]]` across IPC takes longer (`17.1ms–171.4ms`) than C-backed `re` tokenization (`1.4ms–105.6ms`) for short log messages. Offloading is only beneficial if workloads involve multi-KB regex/parsing per log. |
+| **CPU Offloading (`ProcessPoolExecutor`)** | Opt-in via `LOG_ENGINE_PROCESS_POOL_THRESHOLD` (default `0` / disabled) | Repeated benchmarks (5 runs per batch size on Windows `spawn`) showed in-process median tokenization (`2.13 ms` at 100, `10.86 ms` at 1,000, `121.53 ms` at 10,000) beats `ProcessPoolExecutor(2)` medians (`5.58 ms`, `15.09 ms`, `176.67 ms`) due to pipe/pickle IPC overhead. |
 
-### Why Multi-Worker Async Batching Beats Tiny Unbatched Writes
-On 10,000 events (`batch_size=50` vs `200` vs `1000`):
-- `workers=4, batch_size=50`: `7,410.4 events/s`, `avg_db_write=21.70ms`
-- `workers=4, batch_size=200`: `8,965.2 events/s`, `avg_db_write=69.28ms`
-- `workers=1, batch_size=200`: `9,029.9 events/s`, `avg_db_write=9.39ms` (SQLite writes serialize on a single writer; multiple async workers shine when pre-processing/staging overlaps with SQLite `fsync`/WAL commits and when fault recovery runs concurrently while another worker commits).
+### Single-Worker vs Multi-Worker on SQLite
+Because all durable SQLite commits serialize behind one write lock, adding workers does **not** increase raw commit throughput on this workload:
+- `1 worker, batch_size=200`: **9,174.9 events/s** (`1.090 s` for 10,000 events)
+- `4 workers, batch_size=200`: **7,924.5 events/s** (`1.262 s` for 10,000 events)
+- `4 workers, batch_size=1000`: **8,112.9 events/s** (`1.233 s` for 10,000 events)
+
+Extra workers only add asyncio scheduling/lock-handoff overhead during normal batched ingestion; their main role is keeping pipeline throughput moving if one worker stalls on fault recovery.
 
 ---
 
@@ -56,14 +58,23 @@ On 10,000 events (`batch_size=50` vs `200` vs `1000`):
   - `AND`: sorts terms by ascending `doc_freq` (**rarest term first**) and uses two-pointer merge or galloping `bisect_left` when `len_b > 8 * len_a`.
   - `OR`: `heapq.merge` deduplicated union across sorted `doc_ids`.
   - `PHRASE`: intersects rarest terms first, then verifies sequential adjacency (`pos + offset` in next term's positions).
-- **Updates & Deletes**: compact forward index (`_doc_terms`) tracks each document's interned term IDs so `update_document` / `delete_document` removes old postings in $O(\text{tokens in doc})$ and prunes empty terms with zero stale entries.
+- **Updates & Deletes**: compact forward index (`_doc_terms`) tracks each document's interned term IDs so `update_document` / `delete_document` removes old postings and prunes empty terms with zero stale entries.
 
-### Segment-Packed Persistence in SQLite
-Micro-benchmarking individual `(term, doc_id)` rows in a `WITHOUT ROWID` table took **49.53s for 800k postings** (~100k docs) due to random B-tree page splits.  
-Instead, each committed batch writes one zlib-compressed binary segment into `index_segments(seg_id, doc_count, payload)` alongside an `index_tombstones(doc_id, min_valid_seg_id)` table:
-- **Ingestion**: 100k logs + segments write in **~1.79s** (nearly 28x faster).
-- **Startup reload**: hydrating 100k documents from `index_segments` without re-tokenizing `logs` takes **~47ms**, avoiding unnecessary full-index reconstruction.
-- **Rebuild**: `POST /api/v1/admin/reindex` streams all `INDEXED` logs, re-tokenizes deterministically, replaces `index_segments`, clears `index_tombstones`, and increments `index_generation`.
+### Segment-Packed Persistence vs Row-Per-Posting (`benchmarks/compare_storage_formats.py`)
+We compared inserting `100,000` tokenized documents (`919,999` term postings, `batch_size=1000`) into two SQLite WAL schemas:
+- **Row-per-posting (`WITHOUT ROWID` `(term_id, doc_id, pos)`)**: **3.065 s**
+- **Segment-packed (`index_segments` zlib blobs)**: **0.742 s** (**4.13x faster**)
+
+On startup, `load_persisted_index` reconstructs the in-memory `InvertedIndex` from `index_segments` + `index_tombstones` without re-tokenizing `logs`:
+- **10,000 docs**: `106.98 ms`
+- **100,000 docs**: `1,442.15 ms` (`1,502.07 ms` in `compare_storage_formats.py`)
+- **500,000 docs**: `6,994.11 ms`
+
+### Safe Concurrent Reindex (`POST /api/v1/admin/reindex`)
+To rebuild the index safely while ingestion continues:
+1. Reads an initial snapshot of `INDEXED` logs and tokenizes them outside `_async_write_lock` so ingestion isn't blocked during tokenization.
+2. Acquires `_async_write_lock`, re-queries `INDEXED` logs inside the SQLite transaction to tokenize any delta committed or updated since the snapshot (and exclude deleted logs), replaces `index_segments` / `index_tombstones`, and increments `index_generation`.
+3. While still holding `_async_write_lock`, atomically swaps the in-memory `InvertedIndex` internals (`InvertedIndex.replace_tokenized`).
 
 ---
 
@@ -73,14 +84,13 @@ Instead, each committed batch writes one zlib-compressed binary segment into `in
   - Normalizes whitespace and lowercases terms while preserving uppercase boolean operators (`AND`, `OR`, `NOT`).
   - Sorts and deduplicates `services` and `levels` filters.
 - **Zero-Stale O(1) Invalidation**:
-  - `system_state.index_generation` increments inside the exact SQLite transaction that commits newly indexed logs, updates, deletes, or reindex operations.
-  - Because `index_generation` is embedded in every Redis cache key, newly indexed logs immediately produce cache misses for new searches without blocking Redis on `KEYS` / `SCAN` invalidations, even if Redis restarted during indexing.
-  - Old keys expire naturally via configurable TTL (`LOG_ENGINE_CACHE_TTL_SECONDS`, default `60s`).
+  - `system_state.index_generation` increments inside the SQLite transaction that commits newly indexed logs, updates, deletes, or reindex operations.
+  - Because `index_generation` is embedded in every Redis cache key, newly indexed logs immediately produce cache misses for new searches without blocking Redis on `KEYS` / `SCAN` invalidations, even if Redis disconnected during indexing. Old keys expire via TTL (`LOG_ENGINE_CACHE_TTL_SECONDS`, default `60s`).
 - **Graceful Fallback**: Redis errors/timeouts (`0.25s` socket timeout) trip a `5s` circuit breaker (`SearchCache._circuit_open_until`) and fall back directly to `InvertedIndex` + SQLite.
 
 ---
 
-## 5. Reliability, Delivery Guarantees & Limitations
+## 5. Reliability, Delivery Guarantees & Security
 
 ### Delivery Guarantees
 - **Write-Ahead Durable Staging (At-Least-Once Processing, Effectively-Once Indexing)**:
@@ -88,46 +98,67 @@ Instead, each committed batch writes one zlib-compressed binary segment into `in
   2. Queue slots are reserved atomically (`BoundedLogQueue.reserve`); if capacity is reached, HTTP `429 Too Many Requests` (`Retry-After: 1`) is returned *before* writing to SQLite—preventing unbounded memory growth and orphaned rows.
   3. Raw events are durably committed to SQLite (`status = 'PENDING'`) **before** returning HTTP `202 Accepted`.
   4. Workers commit `logs.status = 'INDEXED'`, `index_segments`, `services`, and `index_generation` inside a single `BEGIN IMMEDIATE ... COMMIT` transaction, guarding with `AND status != 'INDEXED'` to prevent duplicate indexing.
-- **Failure Isolation & Recovery**:
+- **Failure Isolation & Periodic Recovery**:
   - **Worker crashes**: `PipelineManager` catches worker exceptions, increments `worker_crashes`, recovers un-committed `in_flight_batch` items, and spawns replacement workers.
   - **Malformed queued items**: validated per-event in `BatchProcessor`; bad events move independently to `failed_events` (`DEAD_LETTER`) while valid neighbors succeed.
-  - **Transient DB failures**: exponential backoff with jitter (`base * 2**attempt`, capped at `max_delay`), transitioning exhausted events to `DEAD_LETTER` (buffered in emergency memory deque if DB is still unreachable during DLQ persistence, flushed on recovery).
-  - **Startup recovery**: scans `PENDING`, `PROCESSING`, and due `RETRYING` rows in SQLite and feeds them respecting bounded queue limits.
-  - **Graceful shutdown**: stops accepting new HTTP writes (`503`), drains queued/in-flight batches cleanly up to `shutdown_drain_timeout_seconds`, and leaves any un-drained events durably `PENDING` for next startup.
-
-### Known Limitations
-1. **Single-node architecture**: SQLite WAL serializes writes to one local disk file; scaling beyond a single node requires sharding or migrating storage/index to a distributed store.
-2. **In-memory index footprint**: All active term postings reside in process memory (`~207 MB` delta at 500,000 events). Multi-million-event retention without pruning would require segment eviction or mmap-backed postings.
-3. **SQLite synchronous mode**: Default `PRAGMA synchronous=NORMAL` in WAL mode is safe against application crashes (including `SIGKILL`), whereas OS power-loss durability requires setting `LOG_ENGINE_SQLITE_SYNC=FULL` (higher commit latency).
-4. **High-match SQLite sorting**: Queries matching a large fraction of the corpus (e.g. 100k of 500k logs) spend most time in SQLite `ORDER BY timestamp_ns` sorting; selective queries and Redis cache hits remain sub-5ms.
+  - **Transient DB failures & periodic retries**: workers retry with exponential backoff + jitter up to `max_retries`, persisting `RETRYING` + `next_retry_at_ns` in SQLite. If the app restarts before a retry is due, a periodic background task (`_due_retry_poller_loop`, default every `0.2s`) picks up due `RETRYING` logs while skipping any `doc_id` already tracked in the queue, in-flight in a worker, or sleeping in a retry timer (`is_doc_active`). Exhausted events move to `DEAD_LETTER` (buffered in emergency memory deque if DB is still unreachable during DLQ persistence, flushed on recovery).
+  - **Client-side retries (`app/ingestion/producer.py`)**: retries `429` and `503` responses with exponential backoff + jitter, respects `Retry-After` headers, caps retries at `max_retries`, reuses the exact same `event_id`, and on partial bulk rejections resends only the rejected events.
+  - **Graceful shutdown**: stops accepting new HTTP writes (`503`), drains queued/in-flight batches up to `shutdown_drain_timeout_seconds`, and leaves un-drained events durably `PENDING`.
+- **Admin Endpoint Authentication**: All `/api/v1/admin/*` endpoints require a matching key from `LOG_ENGINE_ADMIN_API_KEY` (`X-API-Key` or `Authorization: Bearer`) checked via `hmac.compare_digest`. If `LOG_ENGINE_ADMIN_API_KEY` is unset or empty, all admin endpoints reject requests (`403`).
 
 ---
 
-## 6. Measured Benchmark Results
+## 6. Limitations
 
-Recorded via `python -m benchmarks.run_benchmarks` on Python 3.12.3 (Windows 11, SQLite WAL `NORMAL`, `FakeRedis` async client, `queue_capacity=20,000`):
+1. **Single node**: Everything runs in one Python process backed by a local SQLite WAL database; write throughput is bounded by a single serialized SQLite writer lock (`_async_write_lock`).
+2. **Inverted index held in RAM**: All term postings and forward mappings live in process memory (`+213.76 MB` RSS delta at 500,000 events), rather than disk-backed/memory-mapped segments.
+3. **No log retention**: There is no TTL, compaction-by-age, or automatic deletion policy to expire old logs and reclaim disk/memory.
+4. **Segments never merged**: Each batch commit appends a new blob row to `index_segments`, and deletes/updates only write rows to `index_tombstones`. Segments are only consolidated when `POST /api/v1/admin/reindex` is executed.
 
-### 6.1 Worker & Batch Size Matrix (10,000 Events)
+---
+
+## 7. Measured Benchmark Results
+
+### Methodology Notes (Important Boundaries)
+- **Pipeline throughput skips HTTP**: `_run_pipeline_workload` stages chunks directly via `repository.stage_bulk_events` and `queue.enqueue_reserved` to isolate worker, SQLite, and indexing costs without FastAPI/HTTP serialization overhead.
+- **Redis is `FakeRedis`**: Cache hit/miss measurements use in-process `fakeredis.aioredis.FakeRedis`, not an external networked Redis server.
+- **Baselines do the same work on the same data**: `LogPulse`, `SQLite FTS5` (`CROSS JOIN` forcing FTS5 index scan first), `SQLite LIKE`, and Python full-scan (`repository.full_scan_search`, a Python loop over all `INDEXED` rows) all compute total match count and return the top `50` rows ordered by `(timestamp_ns DESC, event_id DESC)` on the same SQLite rows.
+
+Recorded on Python 3.12.3 (Windows 11, SQLite WAL `NORMAL`, `queue_capacity=20,000`):
+
+### 7.1 Worker & Batch Size Matrix (10,000 Events, Skips HTTP)
 
 | Workers | Batch Size | Duration (s) | Throughput (events/s) | Avg Latency (ms) | P95 Latency (ms) | Avg DB Write (ms) | RSS Delta (MB) |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 200 | 1.107 | 9,029.9 | 516.14 | 704.00 | 9.39 | 20.95 |
-| 4 | 50 | 1.349 | 7,410.4 | 640.71 | 937.05 | 21.70 | 5.48 |
-| 4 | 200 | 1.115 | 8,965.2 | 434.14 | 578.00 | 69.28 | 4.75 |
-| 4 | 1000 | 1.124 | 8,895.1 | 318.20 | 516.00 | 207.78 | 11.09 |
+| 1 | 200 | 1.090 | 9,174.9 | 492.19 | 719.00 | 11.62 | 21.50 |
+| 4 | 50 | 1.393 | 7,180.3 | 640.76 | 922.00 | 23.02 | 6.56 |
+| 4 | 200 | 1.262 | 7,924.5 | 480.02 | 625.00 | 79.12 | 7.19 |
+| 4 | 1000 | 1.233 | 8,112.9 | 369.46 | 516.00 | 232.82 | 9.56 |
 
-### 6.2 Scale, Search Latency, Cache Impact & Memory (10k / 100k / 500k Events, 4 Workers, Batch 1000)
+### 7.2 Scale, Reload, Search Comparisons & Memory (4 Workers, Batch 1000)
 
-| Volume | Ingestion Throughput (eps) | RSS Delta (MB) | Cache Miss Avg (ms) | Cache Hit Avg (ms) | Indexed Keyword (ms) | Full-Scan Keyword (ms) | Indexed Phrase (ms) | Full-Scan Phrase (ms) |
+*Note: In the synthetic benchmark dataset, 20% of all rows match the test queries (`2,000`, `20,000`, and `100,000` matches).*
+
+| Volume | Ingestion (eps, no HTTP) | RSS Delta (MB) | Index Reload (ms) | Cache Miss HTTP (ms) | Cache Hit `FakeRedis` (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 10,000 | 8,897.4 | 13.14 | 106.98 | 53.79 | 6.22 |
+| 100,000 | 7,388.5 | 63.07 | 1,442.15 | 163.14 | 4.32 |
+| 500,000 | 6,260.0 | 213.76 | 6,994.11 | 638.25 | 4.22 |
+
+#### Search Comparison on Same Data (COUNT + Top-50 Chronological Rows)
+
+| Volume (Matches) | LogPulse Keyword (ms) | SQLite FTS5 Keyword (ms) | SQLite `LIKE` Keyword (ms) | Python Scan Keyword (ms) | LogPulse Phrase (ms) | SQLite FTS5 Phrase (ms) | SQLite `LIKE` Phrase (ms) | Python Scan Phrase (ms) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 10,000 | 9,034.4 | 12.30 | 43.84 | 3.14 | 14.90 | 101.75 | 24.55 | 108.37 |
-| 100,000 | 7,769.3 | 60.21 | 141.02 | 3.54 | 109.51 | 1,165.23 | 191.07 | 1,182.73 |
-| 500,000 | 6,511.4 | 207.46 | 579.68 | 2.76 | 447.06 | 7,358.11 | 876.65 | 6,814.44 |
+| 10,000 (2k) | 15.30 | 14.48 | 20.22 | 128.67 | 36.32 | 17.45 | 20.95 | 108.96 |
+| 100,000 (20k) | 149.82 | 137.94 | 238.26 | 1,816.73 | 266.94 | 148.20 | 194.38 | 1,554.91 |
+| 500,000 (100k) | 419.61 | 505.92 | 953.61 | 9,114.11 | 880.98 | 561.90 | 847.80 | 9,708.57 |
 
-### 6.3 Tokenization: In-Process vs `ProcessPoolExecutor` (2 Workers)
+*SQLite FTS5 index rebuild time on the same data: `30.41 ms` (10k), `275.61 ms` (100k), `1,390.19 ms` (500k).*
 
-| Batch Size | In-Process (ms) | `ProcessPoolExecutor` (ms) | Bottleneck Observation |
-|---:|---:|---:|---|
-| 100 | 1.369 | 20.266 | Process IPC pickling dominates (`14.8x` slower) |
-| 1,000 | 15.510 | 26.319 | IPC overhead still exceeds regex CPU cost |
-| 10,000 | 105.557 | 171.416 | Serializing `dict[str, list[int]]` across pipes costs more than regex scan |
+### 7.3 Tokenization: In-Process vs `ProcessPoolExecutor(2)` (5 Repeats After Warmup)
+
+| Batch Size | In-Process Median (min–max ms) | `ProcessPoolExecutor(2)` Median (min–max ms) |
+|---:|---:|---:|
+| 100 | 2.130 (1.508–3.804) | 5.578 (2.767–16.024) |
+| 1,000 | 10.855 (10.330–13.300) | 15.089 (13.452–19.314) |
+| 10,000 | 121.534 (110.997–934.009) | 176.671 (90.830–187.845) |

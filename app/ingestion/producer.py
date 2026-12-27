@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import email.utils
 import random
 import time
 import uuid
@@ -72,6 +73,9 @@ class GeneratorConfig:
     out_of_order_ratio: float = 0.1
     duplicate_ratio: float = 0.02
     malformed_ratio: float = 0.01
+    max_retries: int = 3
+    retry_base_delay_seconds: float = 0.05
+    retry_max_delay_seconds: float = 2.0
     seed: int | None = 42
 
 
@@ -124,6 +128,40 @@ def build_synthetic_event(
             "user_id": f"user_{uid}",
         },
     }
+
+
+def _parse_retry_after(header_value: str | None) -> float | None:
+    """Parse HTTP Retry-After header (seconds or HTTP-date) into delay seconds."""
+    if not header_value:
+        return None
+    raw = header_value.strip()
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        target = email.utils.parsedate_to_datetime(raw)
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=UTC)
+        return max(0.0, (target - datetime.now(UTC)).total_seconds())
+    except (TypeError, ValueError):
+        return None
+
+
+def _compute_retry_delay(
+    attempt: int,
+    base_delay: float,
+    max_delay: float,
+    retry_after: float | None,
+    rng: random.Random,
+) -> float:
+    exp = min(max_delay, base_delay * (2**attempt))
+    jittered = exp * rng.uniform(0.8, 1.2)
+    if retry_after is not None:
+        return max(jittered, retry_after)
+    return jittered
 
 
 def _resolve_weights(config: GeneratorConfig) -> tuple[list[str], list[float]]:
@@ -217,41 +255,137 @@ async def run_log_generator(
                             sent_ids.append(ev["event_id"])
 
             t_req = time.monotonic()
-            try:
-                if len(payloads) == 1 and config.batch_size == 1:
-                    resp = await client.post("/api/v1/logs", json=payloads[0])
-                    async with lock:
-                        stats["total_sent"] += 1
+            pending_payloads = list(payloads)
+            is_single = len(pending_payloads) == 1 and config.batch_size == 1
+
+            async with lock:
+                stats["total_sent"] += len(pending_payloads)
+
+            for attempt in range(config.max_retries + 1):
+                try:
+                    if is_single:
+                        resp = await client.post("/api/v1/logs", json=pending_payloads[0])
                         if resp.status_code in (200, 202):
-                            stats["accepted"] += 1
-                        elif resp.status_code == 409:
-                            stats["duplicates_rejected"] += 1
-                        elif resp.status_code == 422:
-                            stats["malformed_rejected"] += 1
-                        elif resp.status_code == 429:
-                            stats["queue_rejected"] += 1
-                        else:
+                            async with lock:
+                                stats["accepted"] += 1
+                            break
+                        if resp.status_code == 409:
+                            async with lock:
+                                stats["duplicates_rejected"] += 1
+                            break
+                        if resp.status_code == 422:
+                            async with lock:
+                                stats["malformed_rejected"] += 1
+                            break
+                        if resp.status_code in (429, 503):
+                            if attempt < config.max_retries:
+                                delay = _compute_retry_delay(
+                                    attempt,
+                                    config.retry_base_delay_seconds,
+                                    config.retry_max_delay_seconds,
+                                    _parse_retry_after(resp.headers.get("Retry-After")),
+                                    local_rng,
+                                )
+                                await asyncio.sleep(delay)
+                                continue
+                            async with lock:
+                                if resp.status_code == 429:
+                                    stats["queue_rejected"] += 1
+                                else:
+                                    stats["http_errors"] += 1
+                            break
+                        async with lock:
                             stats["http_errors"] += 1
-                else:
-                    resp = await client.post("/api/v1/logs/bulk", json={"events": payloads})
-                    async with lock:
-                        stats["total_sent"] += len(payloads)
-                        if resp.status_code in (200, 202):
-                            body = resp.json()
+                        break
+
+                    resp = await client.post("/api/v1/logs/bulk", json={"events": pending_payloads})
+                    if resp.status_code in (200, 202):
+                        body = resp.json()
+                        q_rej = int(body.get("queue_rejected", 0))
+                        async with lock:
                             stats["accepted"] += int(body.get("accepted", 0))
                             stats["duplicates_rejected"] += int(body.get("duplicates_rejected", 0))
                             stats["malformed_rejected"] += int(body.get("malformed_rejected", 0))
-                            stats["queue_rejected"] += int(body.get("queue_rejected", 0))
-                        elif resp.status_code == 429:
-                            stats["queue_rejected"] += len(payloads)
-                        elif resp.status_code == 422:
-                            stats["malformed_rejected"] += len(payloads)
+
+                        if q_rej <= 0:
+                            break
+
+                        rejected_ids = {
+                            err.get("event_id")
+                            for err in body.get("errors", [])
+                            if err.get("error_type") == "queue_full" and err.get("event_id")
+                        }
+                        if rejected_ids:
+                            retry_batch = [
+                                p for p in pending_payloads if p.get("event_id") in rejected_ids
+                            ]
                         else:
-                            stats["http_errors"] += len(payloads)
-            except httpx.HTTPError:
-                async with lock:
-                    stats["total_sent"] += len(payloads)
-                    stats["http_errors"] += len(payloads)
+                            accepted_set = set(body.get("accepted_event_ids", []))
+                            dup_set = set(body.get("duplicate_event_ids", []))
+                            retry_batch = [
+                                p
+                                for p in pending_payloads
+                                if p.get("event_id")
+                                and p.get("event_id") not in accepted_set
+                                and p.get("event_id") not in dup_set
+                            ]
+
+                        if attempt < config.max_retries and retry_batch:
+                            pending_payloads = retry_batch
+                            delay = _compute_retry_delay(
+                                attempt,
+                                config.retry_base_delay_seconds,
+                                config.retry_max_delay_seconds,
+                                _parse_retry_after(resp.headers.get("Retry-After")),
+                                local_rng,
+                            )
+                            await asyncio.sleep(delay)
+                            continue
+
+                        async with lock:
+                            stats["queue_rejected"] += q_rej
+                        break
+
+                    if resp.status_code in (429, 503):
+                        if attempt < config.max_retries:
+                            delay = _compute_retry_delay(
+                                attempt,
+                                config.retry_base_delay_seconds,
+                                config.retry_max_delay_seconds,
+                                _parse_retry_after(resp.headers.get("Retry-After")),
+                                local_rng,
+                            )
+                            await asyncio.sleep(delay)
+                            continue
+                        async with lock:
+                            if resp.status_code == 429:
+                                stats["queue_rejected"] += len(pending_payloads)
+                            else:
+                                stats["http_errors"] += len(pending_payloads)
+                        break
+
+                    if resp.status_code == 422:
+                        async with lock:
+                            stats["malformed_rejected"] += len(pending_payloads)
+                        break
+
+                    async with lock:
+                        stats["http_errors"] += len(pending_payloads)
+                    break
+                except httpx.HTTPError:
+                    if attempt < config.max_retries:
+                        delay = _compute_retry_delay(
+                            attempt,
+                            config.retry_base_delay_seconds,
+                            config.retry_max_delay_seconds,
+                            None,
+                            local_rng,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    async with lock:
+                        stats["http_errors"] += len(pending_payloads)
+                    break
 
             if svc_rate > 0:
                 target_elapsed = cur_sz / svc_rate

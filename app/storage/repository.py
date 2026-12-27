@@ -294,12 +294,14 @@ class LogRepository:
         await self.db.run_write(_tx)
 
     async def commit_indexed_batch(
-        self, items: Sequence[ProcessedLogBatchItem]
+        self,
+        items: Sequence[ProcessedLogBatchItem],
+        index: InvertedIndex | None = None,
     ) -> tuple[list[ProcessedLogBatchItem], int]:
         """Atomically persist processed logs, index segment, service stats, and cache epoch.
 
-        Skips any log already marked INDEXED to prevent duplicate indexing.
-        Returns `(committed_items, new_index_generation)`.
+        When `index` is provided, updates the in-memory inverted index under the same
+        write lock so reindex cannot race with concurrent batch commits.
         """
         if not items:
             gen = await self.get_index_generation()
@@ -412,7 +414,14 @@ class LogRepository:
             new_gen = int(row[0]) if row else 1
             return eligible, new_gen
 
-        return await self.db.run_write(_tx)
+        async with self.db._async_write_lock:
+            committed, new_gen = await asyncio.to_thread(self.db.run_write_sync, _tx)
+            if committed and index is not None:
+                await asyncio.to_thread(
+                    index.add_tokenized_batch,
+                    [(c.doc_id, c.term_positions) for c in committed],
+                )
+            return committed, new_gen
 
     async def mark_events_retrying(
         self,
@@ -516,6 +525,27 @@ class LogRepository:
 
         return await self.db.run_read(_read)
 
+    async def get_due_retries_for_recovery(self, limit: int = 500) -> list[dict[str, Any]]:
+        """Fetch RETRYING logs whose next_retry_at_ns is now due."""
+        now_ns = time.time_ns()
+
+        def _read(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                """
+                SELECT id, event_id, timestamp, timestamp_ns, received_at, received_at_ns,
+                       service, level, message, source, metadata_json, retry_count
+                FROM logs
+                WHERE status = 'RETRYING'
+                  AND (next_retry_at_ns IS NULL OR next_retry_at_ns <= ?)
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (now_ns, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+        return await self.db.run_read(_read)
+
     async def load_persisted_index(self, index: InvertedIndex) -> tuple[int, int]:
         """Load persisted binary segments + tombstones directly into `InvertedIndex`."""
 
@@ -549,7 +579,7 @@ class LogRepository:
         ]
         | None = None,
     ) -> tuple[int, int, int]:
-        """Rebuild the persisted and in-memory inverted index from stored INDEXED logs."""
+        """Rebuild the persisted and in-memory inverted index safely alongside ingestion."""
 
         def _fetch_all_indexed(conn: sqlite3.Connection) -> list[tuple[int, str]]:
             rows = conn.execute(
@@ -557,11 +587,11 @@ class LogRepository:
             ).fetchall()
             return [(int(r[0]), str(r[1])) for r in rows]
 
-        rows = await self.db.run_read(_fetch_all_indexed)
-        if parallel_tokenize_fn is not None and rows:
-            tokenized_rows = await asyncio.to_thread(parallel_tokenize_fn, rows)
+        snapshot_rows = await self.db.run_read(_fetch_all_indexed)
+        if parallel_tokenize_fn is not None and snapshot_rows:
+            tokenized_snapshot = await asyncio.to_thread(parallel_tokenize_fn, snapshot_rows)
         else:
-            tokenized_rows = await asyncio.to_thread(
+            tokenized_snapshot = await asyncio.to_thread(
                 lambda data: [
                     (
                         doc_id,
@@ -570,21 +600,45 @@ class LogRepository:
                     )
                     for doc_id, msg in data
                 ],
-                rows,
+                snapshot_rows,
             )
 
-        # Build segments off the event loop and persist atomically.
-        segments_to_write: list[tuple[int, str, bytes]] = []
-        now_iso = utc_now_iso()
-        in_memory_batches: list[tuple[int, dict[str, list[int]]]] = []
-        for i in range(0, len(tokenized_rows), batch_size):
-            chunk = tokenized_rows[i : i + batch_size]
-            batch_pairs = [(doc_id, term_pos) for doc_id, _, term_pos in chunk]
-            in_memory_batches.extend(batch_pairs)
-            seg_blob = InvertedIndex.serialize_segment(batch_pairs)
-            segments_to_write.append((len(chunk), now_iso, seg_blob))
+        snapshot_msg_by_id = dict(snapshot_rows)
+        tokenized_by_id: dict[int, tuple[str, dict[str, list[int]]]] = {
+            doc_id: (norm, term_pos) for doc_id, norm, term_pos in tokenized_snapshot
+        }
+
+        final_pairs: list[tuple[int, dict[str, list[int]]]] = []
 
         def _tx(conn: sqlite3.Connection) -> int:
+            # Re-read INDEXED rows under write lock to catch logs committed or updated
+            # while the initial snapshot was being tokenized.
+            current_rows = conn.execute(
+                "SELECT id, message FROM logs WHERE status = 'INDEXED' ORDER BY id ASC"
+            ).fetchall()
+
+            final_rows: list[tuple[int, str, dict[str, list[int]]]] = []
+            delta_updates: list[tuple[str, int]] = []
+            for r in current_rows:
+                doc_id = int(r[0])
+                raw_msg = str(r[1])
+                if snapshot_msg_by_id.get(doc_id) == raw_msg and doc_id in tokenized_by_id:
+                    norm, term_pos = tokenized_by_id[doc_id]
+                else:
+                    norm = normalize_message(raw_msg)
+                    term_pos = tokenize_with_positions(norm)
+                    delta_updates.append((norm, doc_id))
+                final_rows.append((doc_id, norm, term_pos))
+                final_pairs.append((doc_id, term_pos))
+
+            now_iso = utc_now_iso()
+            segments_to_write: list[tuple[int, str, bytes]] = []
+            for i in range(0, len(final_rows), batch_size):
+                chunk = final_rows[i : i + batch_size]
+                batch_pairs = [(doc_id, term_pos) for doc_id, _, term_pos in chunk]
+                seg_blob = InvertedIndex.serialize_segment(batch_pairs)
+                segments_to_write.append((len(chunk), now_iso, seg_blob))
+
             conn.execute("DELETE FROM index_segments")
             conn.execute("DELETE FROM index_tombstones")
             if segments_to_write:
@@ -592,10 +646,11 @@ class LogRepository:
                     "INSERT INTO index_segments(doc_count, created_at, payload) VALUES (?, ?, ?)",
                     segments_to_write,
                 )
-            conn.executemany(
-                "UPDATE logs SET normalized_message = ? WHERE id = ?",
-                [(norm, doc_id) for doc_id, norm, _ in tokenized_rows],
-            )
+            if delta_updates:
+                conn.executemany(
+                    "UPDATE logs SET normalized_message = ? WHERE id = ?",
+                    delta_updates,
+                )
             row = conn.execute(
                 """
                 UPDATE system_state
@@ -606,14 +661,11 @@ class LogRepository:
             ).fetchone()
             return int(row[0]) if row else 1
 
-        new_gen = await self.db.run_write(_tx)
+        async with self.db._async_write_lock:
+            new_gen = await asyncio.to_thread(self.db.run_write_sync, _tx)
+            await asyncio.to_thread(index.replace_tokenized, final_pairs)
 
-        def _swap_memory() -> None:
-            index.clear()
-            index.add_tokenized_batch(in_memory_batches)
-
-        await asyncio.to_thread(_swap_memory)
-        return len(tokenized_rows), index.term_count, new_gen
+        return len(final_pairs), index.term_count, new_gen
 
     async def update_log_message(
         self, event_id: str, new_message: str, index: InvertedIndex
@@ -664,12 +716,13 @@ class LogRepository:
             ).fetchone()
             return doc_id, int(gen_row[0]) if gen_row else 1
 
-        res = await self.db.run_write(_tx)
-        if res is None:
-            return False
-        doc_id, _ = res
-        index.update_document(doc_id, norm)
-        return True
+        async with self.db._async_write_lock:
+            res = await asyncio.to_thread(self.db.run_write_sync, _tx)
+            if res is None:
+                return False
+            doc_id, _ = res
+            index.update_document(doc_id, norm)
+            return True
 
     async def delete_log(self, event_id: str, index: InvertedIndex) -> bool:
         """Delete a log by event_id without leaving stale entries in disk or memory index."""
@@ -705,11 +758,12 @@ class LogRepository:
             )
             return doc_id, service, status
 
-        res = await self.db.run_write(_tx)
-        if res is None:
-            return False
-        index.delete_document(res[0])
-        return True
+        async with self.db._async_write_lock:
+            res = await asyncio.to_thread(self.db.run_write_sync, _tx)
+            if res is None:
+                return False
+            index.delete_document(res[0])
+            return True
 
     async def get_log_by_event_id(self, event_id: str) -> LogRecord | None:
         def _read(conn: sqlite3.Connection) -> LogRecord | None:

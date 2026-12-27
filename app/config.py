@@ -52,6 +52,7 @@ class Settings:
     max_retries: int = 3
     retry_base_delay_seconds: float = 0.1
     retry_max_delay_seconds: float = 5.0
+    retry_poll_interval_seconds: float = 0.2
     shutdown_drain_timeout_seconds: float = 10.0
 
     # CPU Offloading (disabled by default; IPC overhead exceeds regex tokenization on short logs)
@@ -62,12 +63,18 @@ class Settings:
     default_search_limit: int = 50
     max_search_limit: int = 1_000
 
+    # Admin Security
+    admin_api_key: str | None = None
+
     @classmethod
     def from_env(cls) -> Settings:
         """Build Settings from environment variables."""
         sync_mode = os.getenv("LOG_ENGINE_SQLITE_SYNC", "NORMAL").upper()
         if sync_mode not in {"OFF", "NORMAL", "FULL", "EXTRA"}:
             sync_mode = "NORMAL"
+
+        raw_admin_key = os.getenv("LOG_ENGINE_ADMIN_API_KEY")
+        admin_api_key = raw_admin_key.strip() if raw_admin_key and raw_admin_key.strip() else None
 
         return cls(
             db_path=os.getenv("LOG_ENGINE_DB_PATH", "data/logs.db"),
@@ -89,11 +96,13 @@ class Settings:
             max_retries=_env_int("LOG_ENGINE_MAX_RETRIES", 3),
             retry_base_delay_seconds=_env_float("LOG_ENGINE_RETRY_BASE_DELAY_SECONDS", 0.1),
             retry_max_delay_seconds=_env_float("LOG_ENGINE_RETRY_MAX_DELAY_SECONDS", 5.0),
+            retry_poll_interval_seconds=_env_float("LOG_ENGINE_RETRY_POLL_INTERVAL_SECONDS", 0.2),
             shutdown_drain_timeout_seconds=_env_float(
                 "LOG_ENGINE_SHUTDOWN_DRAIN_TIMEOUT_SECONDS", 10.0
             ),
-            use_process_pool_threshold=_env_int("LOG_ENGINE_PROCESS_POOL_THRESHOLD", 1_000),
+            use_process_pool_threshold=_env_int("LOG_ENGINE_PROCESS_POOL_THRESHOLD", 0),
             process_pool_workers=_env_int("LOG_ENGINE_PROCESS_POOL_WORKERS", 2),
             default_search_limit=_env_int("LOG_ENGINE_DEFAULT_SEARCH_LIMIT", 50),
             max_search_limit=_env_int("LOG_ENGINE_MAX_SEARCH_LIMIT", 1_000),
+            admin_api_key=admin_api_key,
         )
