@@ -76,7 +76,7 @@ async def test_malformed_queued_message_isolated_to_dead_letter(make_harness) ->
     assert (await h.client.get("/api/v1/logs/evt_good_neighbor")).json()["status"] == "INDEXED"
 
     # Malformed queued item is inspectable via /admin/failed.
-    failed = (await h.client.get("/api/v1/admin/failed")).json()
+    failed = (await h.client.get("/api/v1/admin/failed", headers=h.admin_headers)).json()
     assert failed["total"] == 1
     assert failed["items"][0]["status"] == "DEAD_LETTER"
     assert failed["items"][0]["error_type"] == "EventValidationError"
@@ -116,14 +116,14 @@ async def test_database_unavailable_backoff_retry_and_dlq_recovery(make_harness)
     orig_commit = h.engine.repository.commit_indexed_batch
     fail_calls = 0
 
-    async def _flaky_commit(items):
+    async def _flaky_commit(items, **kwargs):
         nonlocal fail_calls
         fail_calls += 1
         if fail_calls == 1:
             from app.storage.database import DatabaseUnavailableError
 
             raise DatabaseUnavailableError("Transient DB lock outage")
-        return await orig_commit(items)
+        return await orig_commit(items, **kwargs)
 
     h.engine.repository.commit_indexed_batch = _flaky_commit  # type: ignore[method-assign]
     r2 = await h.client.post(
@@ -145,7 +145,7 @@ async def test_database_unavailable_backoff_retry_and_dlq_recovery(make_harness)
     h.engine.repository.commit_indexed_batch = orig_commit  # type: ignore[method-assign]
     always_fail_calls = 0
 
-    async def _always_fail(items):
+    async def _always_fail(items, **kwargs):
         nonlocal always_fail_calls
         always_fail_calls += 1
         from app.storage.database import DatabaseUnavailableError
@@ -167,13 +167,23 @@ async def test_database_unavailable_backoff_retry_and_dlq_recovery(make_harness)
     assert await h.engine.pipeline.wait_until_idle(timeout_seconds=5.0)
     assert always_fail_calls == 3  # initial attempt + 2 retries
 
-    dlq = (await h.client.get("/api/v1/admin/failed", params={"status": "DEAD_LETTER"})).json()
+    dlq = (
+        await h.client.get(
+            "/api/v1/admin/failed",
+            params={"status": "DEAD_LETTER"},
+            headers=h.admin_headers,
+        )
+    ).json()
     assert dlq["total"] == 1
     assert dlq["items"][0]["event_id"] == "evt_dlq_1"
 
     # Fix DB and trigger /api/v1/admin/retry!
     h.engine.repository.commit_indexed_batch = orig_commit  # type: ignore[method-assign]
-    retry_resp = await h.client.post("/api/v1/admin/retry", json={"event_ids": ["evt_dlq_1"]})
+    retry_resp = await h.client.post(
+        "/api/v1/admin/retry",
+        json={"event_ids": ["evt_dlq_1"]},
+        headers=h.admin_headers,
+    )
     assert retry_resp.status_code == 200
     assert retry_resp.json()["requeued"] == 1
     assert await h.engine.pipeline.wait_until_idle(timeout_seconds=5.0)
@@ -273,7 +283,7 @@ async def test_process_pool_offload_on_large_batch_and_reindex(make_harness) -> 
     assert res.status_code == 202
     assert await h.engine.pipeline.wait_until_idle(timeout_seconds=15.0)
 
-    reindex = await h.client.post("/api/v1/admin/reindex")
+    reindex = await h.client.post("/api/v1/admin/reindex", headers=h.admin_headers)
     assert reindex.status_code == 200
     assert reindex.json()["documents_indexed"] == 80
     assert (await h.client.get("/api/v1/search", params={"q": "workload"})).json()["total"] == 80

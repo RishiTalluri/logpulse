@@ -29,6 +29,7 @@ class BoundedLogQueue:
         self.maxsize = maxsize
         self._queue: asyncio.Queue[QueueItem] = asyncio.Queue()
         self._reserved: int = 0
+        self._tracked_doc_ids: set[int] = set()
         self._space_event = asyncio.Event()
         self._space_event.set()
         self._drained_event = asyncio.Event()
@@ -48,6 +49,10 @@ class BoundedLogQueue:
 
     def is_full(self) -> bool:
         return self.used_capacity() >= self.maxsize
+
+    def is_doc_active(self, doc_id: int) -> bool:
+        """Return True if `doc_id` is queued or currently being processed by a worker."""
+        return doc_id in self._tracked_doc_ids
 
     def _update_space_event(self) -> None:
         if self.used_capacity() < self.maxsize:
@@ -104,6 +109,8 @@ class BoundedLogQueue:
         """Push items into previously reserved slots (non-blocking)."""
         count = len(items)
         for item in items:
+            if item.doc_id is not None:
+                self._tracked_doc_ids.add(item.doc_id)
             self._queue.put_nowait(item)
         self._reserved = max(0, self._reserved - count)
         if self.is_empty():
@@ -120,6 +127,8 @@ class BoundedLogQueue:
 
     def enqueue_nowait_unbounded_bypass(self, item: QueueItem) -> None:
         """Force-push an item directly (used strictly in fault-injection tests)."""
+        if item.doc_id is not None:
+            self._tracked_doc_ids.add(item.doc_id)
         self._queue.put_nowait(item)
         self._drained_event.clear()
         self._update_space_event()
@@ -170,7 +179,11 @@ class BoundedLogQueue:
         self._update_space_event()
         return batch
 
-    def task_done_batch(self, count: int) -> None:
+    def task_done_batch(self, count: int, doc_ids: Sequence[int | None] | None = None) -> None:
+        if doc_ids:
+            for doc_id in doc_ids:
+                if doc_id is not None:
+                    self._tracked_doc_ids.discard(doc_id)
         for _ in range(count):
             self._queue.task_done()
         if self.is_empty():

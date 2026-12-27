@@ -63,4 +63,4 @@ class ProcessingWorker:
                 # Clear only on clean completion so supervisor can recover crashed batches.
                 self.in_flight_batch = []
             finally:
-                self.queue.task_done_batch(len(batch))
+                self.queue.task_done_batch(len(batch), [item.doc_id for item in batch])

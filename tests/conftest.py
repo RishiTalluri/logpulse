@@ -24,6 +24,12 @@ class EngineHarness:
     settings: Settings
     fake_redis: fakeredis.aioredis.FakeRedis
 
+    @property
+    def admin_headers(self) -> dict[str, str]:
+        if not self.settings.admin_api_key:
+            return {}
+        return {"X-API-Key": self.settings.admin_api_key}
+
 
 @pytest.fixture
 async def make_harness(tmp_path: Path):
@@ -44,6 +50,7 @@ async def make_harness(tmp_path: Path):
         retry_base_delay_seconds: float = 0.02,
         retry_max_delay_seconds: float = 0.1,
         use_process_pool_threshold: int = 0,
+        admin_api_key: str | None = "test-admin-key",
     ) -> EngineHarness:
         db_path = str(tmp_path / db_name)
         fr = (
@@ -64,6 +71,7 @@ async def make_harness(tmp_path: Path):
             retry_max_delay_seconds=retry_max_delay_seconds,
             use_process_pool_threshold=use_process_pool_threshold,
             shutdown_drain_timeout_seconds=5.0,
+            admin_api_key=admin_api_key,
         )
         application = create_app(settings=cfg, redis_client=fr if redis_enabled else None)
         lifespan_ctx = application.router.lifespan_context(application)

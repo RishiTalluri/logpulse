@@ -288,6 +288,17 @@ class InvertedIndex:
             for doc_id, term_positions in batch:
                 self._add_tokenized_unlocked(doc_id, term_positions)
 
+    def replace_tokenized(self, batch: Sequence[tuple[int, dict[str, list[int]]]]) -> None:
+        """Build a fresh index from `batch` off-lock, then swap internals atomically."""
+        staged = InvertedIndex()
+        for doc_id, term_positions in batch:
+            staged._add_tokenized_unlocked(doc_id, term_positions)
+        with self._lock:
+            self._postings = staged._postings
+            self._term_to_id = staged._term_to_id
+            self._id_to_term = staged._id_to_term
+            self._doc_terms = staged._doc_terms
+
     def has_document(self, doc_id: int) -> bool:
         with self._lock:
             return doc_id in self._doc_terms

@@ -93,7 +93,7 @@ async def test_arrival_order_and_reindex_determinism(make_harness) -> None:
         assert r_seq["total"] == r_par["total"]
 
     # 3. Rebuilding the index produces the exact same logical index as incremental indexing.
-    reindex_resp = await h_par.client.post("/api/v1/admin/reindex")
+    reindex_resp = await h_par.client.post("/api/v1/admin/reindex", headers=h_par.admin_headers)
     assert reindex_resp.status_code == 200
     assert reindex_resp.json()["documents_indexed"] == 200
     logical_rebuilt = await _logical_index_snapshot(h_par.engine)

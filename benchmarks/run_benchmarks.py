@@ -1,13 +1,15 @@
-"""Controlled end-to-end benchmarking script across 10k, 100k, and 500k events.
+"""Controlled benchmark suite across 10k, 100k, and 500k events.
 
-Evaluates:
-1. Single-worker vs multi-worker pipeline throughput.
-2. Varying batch sizes (50, 200, 1000).
-3. Search performance with vs without Redis caching (cache miss vs hit).
-4. Indexed search vs full-scan search.
-5. Processing throughput under increasing scale (10k, 100k, 500k events).
-6. Process RSS memory consumption under sustained ingestion.
-7. Tokenization IPC overhead: in-process vs ProcessPoolExecutor across batch sizes.
+Methodology notes (honest measurement boundaries):
+- Pipeline ingestion throughput skips HTTP/FastAPI serialization and stages events directly
+  into LogRepository + BoundedLogQueue to isolate worker, SQLite, and indexing performance.
+- Redis benchmarks use in-process `FakeRedis`, not an external networked Redis daemon.
+- Search comparisons evaluate LogPulse's InvertedIndex against:
+  1. SQLite FTS5 (`logs_fts`) performing the same COUNT(*) + chronological LIMIT 50 query.
+  2. SQLite `LOWER(message) LIKE` performing the same COUNT(*) + chronological LIMIT 50 query.
+  3. Python-loop full scan (`repository.full_scan_search`).
+- Startup index reload (`load_persisted_index`) is measured directly by reconstructing a fresh
+  InvertedIndex from persisted SQLite `index_segments`.
 """
 
 from __future__ import annotations
@@ -16,6 +18,8 @@ import asyncio
 import gc
 import json
 import os
+import sqlite3
+import statistics
 import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -27,10 +31,12 @@ import httpx
 import psutil
 
 from app.config import Settings
+from app.indexing.inverted_index import InvertedIndex
 from app.indexing.tokenizer import tokenize_batch_worker
+from app.ingestion.collector import _staged_to_queue_item
 from app.ingestion.validator import validate_raw_event
 from app.main import create_app
-from app.storage.repository import SearchFilters
+from app.storage.repository import SearchFilters, _row_to_log_record
 
 
 def _generate_staged_chunk(start_idx: int, count: int, seed: int = 42) -> list[dict[str, Any]]:
@@ -74,6 +80,69 @@ def _generate_staged_chunk(start_idx: int, count: int, seed: int = 42) -> list[d
     return out
 
 
+def _build_fts5_index(conn: sqlite3.Connection) -> float:
+    t0 = time.perf_counter()
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS logs_fts "
+        "USING fts5(message, content='logs', content_rowid='id')"
+    )
+    conn.execute("INSERT INTO logs_fts(logs_fts) VALUES('rebuild')")
+    conn.execute("COMMIT")
+    return (time.perf_counter() - t0) * 1000.0
+
+
+def _run_sqlite_like_query(
+    conn: sqlite3.Connection,
+    where_sql: str,
+    params: list[Any],
+    limit: int = 50,
+) -> tuple[int, int, float]:
+    t0 = time.perf_counter()
+    total = int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM logs WHERE status = 'INDEXED' AND {where_sql}",
+            params,
+        ).fetchone()[0]
+    )
+    rows = conn.execute(
+        f"SELECT * FROM logs WHERE status = 'INDEXED' AND {where_sql} "
+        "ORDER BY timestamp_ns DESC, event_id DESC LIMIT ?",
+        [*params, limit],
+    ).fetchall()
+    records = [_row_to_log_record(r) for r in rows]
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return total, len(records), elapsed_ms
+
+
+def _run_sqlite_fts5_query(
+    conn: sqlite3.Connection,
+    match_expr: str,
+    extra_where: str = "",
+    extra_params: list[Any] | None = None,
+    limit: int = 50,
+) -> tuple[int, int, float]:
+    extra = f" AND {extra_where}" if extra_where else ""
+    params = [match_expr, *(extra_params or [])]
+    t0 = time.perf_counter()
+    total = int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM logs_fts f CROSS JOIN logs l ON l.id = f.rowid "
+            f"WHERE logs_fts MATCH ? AND l.status = 'INDEXED'{extra}",
+            params,
+        ).fetchone()[0]
+    )
+    rows = conn.execute(
+        f"SELECT l.* FROM logs_fts f CROSS JOIN logs l ON l.id = f.rowid "
+        f"WHERE logs_fts MATCH ? AND l.status = 'INDEXED'{extra} "
+        "ORDER BY l.timestamp_ns DESC, l.event_id DESC LIMIT ?",
+        [*params, limit],
+    ).fetchall()
+    records = [_row_to_log_record(r) for r in rows]
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return total, len(records), elapsed_ms
+
+
 async def _run_pipeline_workload(
     *,
     num_events: int,
@@ -113,7 +182,6 @@ async def _run_pipeline_workload(
                 raw_chunk = _generate_staged_chunk(start, cur_n, seed=seed)
                 staged_chunk = [validate_raw_event(ev) for ev in raw_chunk]
                 accepted, _ = await engine.repository.stage_bulk_events(staged_chunk)
-                from app.ingestion.collector import _staged_to_queue_item
 
                 q_items = [_staged_to_queue_item(doc_id, ev) for doc_id, ev in accepted]
                 granted = await engine.queue.reserve(len(q_items), timeout_seconds=30.0)
@@ -135,11 +203,23 @@ async def _run_pipeline_workload(
             )
 
             search_stats: dict[str, Any] = {}
+            reload_stats: dict[str, Any] = {}
             if measure_search:
+                # Measure real persisted index reload into a fresh InvertedIndex instance
+                t_rel = time.perf_counter()
+                fresh_index = InvertedIndex()
+                reloaded_docs, _ = await engine.repository.load_persisted_index(fresh_index)
+                reload_ms = (time.perf_counter() - t_rel) * 1000.0
+                assert reloaded_docs == num_events
+                reload_stats = {
+                    "reloaded_docs": reloaded_docs,
+                    "reload_index_ms": round(reload_ms, 2),
+                }
+
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app), base_url="http://bench"
                 ) as client:
-                    # 1. Cold cache (indexed search)
+                    # 1. Cold cache (indexed HTTP search via FakeRedis miss)
                     miss_times: list[float] = []
                     for q_param in [
                         {"q": "gateway timeout", "limit": 50},
@@ -152,7 +232,7 @@ async def _run_pipeline_workload(
                         assert r.json()["cache_hit"] is False
                         miss_times.append((time.perf_counter() - t_q) * 1000.0)
 
-                    # 2. Warm Redis cache (cache hit)
+                    # 2. Warm FakeRedis cache (cache hit)
                     hit_times: list[float] = []
                     for q_param in [
                         {"q": "gateway timeout", "limit": 50},
@@ -165,9 +245,26 @@ async def _run_pipeline_workload(
                         assert r.json()["cache_hit"] is True
                         hit_times.append((time.perf_counter() - t_q) * 1000.0)
 
-                    # 3. Full-table scan baseline
+                    # 3. Direct LogPulse InvertedIndex + SQLite repository (same work as SQL/FTS5)
+                    t_lp_kw = time.perf_counter()
+                    cand_kw = engine.query_engine.execute(q="gateway timeout", operator="AND")
+                    lp_kw_total, lp_kw_rows, _ = await engine.repository.search_logs(
+                        cand_kw, SearchFilters(limit=50)
+                    )
+                    lp_kw_ms = (time.perf_counter() - t_lp_kw) * 1000.0
+
+                    t_lp_ph = time.perf_counter()
+                    cand_ph = engine.query_engine.execute(
+                        phrase="payment gateway connection timeout"
+                    )
+                    lp_ph_total, lp_ph_rows, _ = await engine.repository.search_logs(
+                        cand_ph, SearchFilters(limit=50)
+                    )
+                    lp_ph_ms = (time.perf_counter() - t_lp_ph) * 1000.0
+
+                    # 4. Python-loop full scan baseline
                     t_fs1 = time.perf_counter()
-                    fs_total, _ = await engine.repository.full_scan_search(
+                    fs_kw_total, _ = await engine.repository.full_scan_search(
                         terms=["gateway", "timeout"],
                         operator="AND",
                         filters=SearchFilters(limit=50),
@@ -180,36 +277,54 @@ async def _run_pipeline_workload(
                         phrase_terms=["payment", "gateway", "connection", "timeout"],
                         filters=SearchFilters(limit=50),
                     )
-                    fs_phrase_ms = (time.perf_counter() - t_fs2) * 1000.0
+                    fs_ph_ms = (time.perf_counter() - t_fs2) * 1000.0
 
-                    # Compare indexed HTTP latency on exact same queries
-                    t_idx1 = time.perf_counter()
-                    r_idx1 = await client.get(
-                        "/api/v1/search", params={"q": "gateway timeout", "limit": 50, "offset": 1}
-                    )
-                    idx_kw_ms = (time.perf_counter() - t_idx1) * 1000.0
-                    assert r_idx1.json()["total"] == fs_total
+                    assert lp_kw_total == fs_kw_total
+                    assert lp_ph_total == fs_ph_total
 
-                    t_idx2 = time.perf_counter()
-                    r_idx2 = await client.get(
-                        "/api/v1/search",
-                        params={
-                            "phrase": "payment gateway connection timeout",
-                            "limit": 50,
-                            "offset": 1,
-                        },
-                    )
-                    idx_phrase_ms = (time.perf_counter() - t_idx2) * 1000.0
-                    assert r_idx2.json()["total"] == fs_ph_total
+                    # 5. SQLite LIKE and SQLite FTS5 on the exact same SQLite DB & rows
+                    fts_conn = sqlite3.connect(db_path)
+                    fts_conn.row_factory = sqlite3.Row
+                    try:
+                        fts_build_ms = _build_fts5_index(fts_conn)
+
+                        like_kw_total, like_kw_cnt, like_kw_ms = _run_sqlite_like_query(
+                            fts_conn,
+                            "LOWER(message) LIKE ? AND LOWER(message) LIKE ?",
+                            ["%gateway%", "%timeout%"],
+                        )
+                        like_ph_total, like_ph_cnt, like_ph_ms = _run_sqlite_like_query(
+                            fts_conn,
+                            "LOWER(message) LIKE ?",
+                            ["%payment gateway connection timeout%"],
+                        )
+                        fts_kw_total, fts_kw_cnt, fts_kw_ms = _run_sqlite_fts5_query(
+                            fts_conn, "gateway AND timeout"
+                        )
+                        fts_ph_total, fts_ph_cnt, fts_ph_ms = _run_sqlite_fts5_query(
+                            fts_conn, '"payment gateway connection timeout"'
+                        )
+                    finally:
+                        fts_conn.close()
+
+                    assert like_kw_total == fts_kw_total == lp_kw_total
+                    assert like_ph_total == fts_ph_total == lp_ph_total
+                    assert like_kw_cnt == fts_kw_cnt == len(lp_kw_rows)
+                    assert like_ph_cnt == fts_ph_cnt == len(lp_ph_rows)
 
                     search_stats = {
                         "cache_miss_avg_ms": round(sum(miss_times) / len(miss_times), 3),
                         "cache_hit_avg_ms": round(sum(hit_times) / len(hit_times), 3),
-                        "indexed_keyword_ms": round(idx_kw_ms, 3),
-                        "full_scan_keyword_ms": round(fs_kw_ms, 3),
-                        "indexed_phrase_ms": round(idx_phrase_ms, 3),
-                        "full_scan_phrase_ms": round(fs_phrase_ms, 3),
-                        "matched_docs": fs_total,
+                        "logpulse_keyword_ms": round(lp_kw_ms, 3),
+                        "fts5_keyword_ms": round(fts_kw_ms, 3),
+                        "sqlite_like_keyword_ms": round(like_kw_ms, 3),
+                        "python_scan_keyword_ms": round(fs_kw_ms, 3),
+                        "logpulse_phrase_ms": round(lp_ph_ms, 3),
+                        "fts5_phrase_ms": round(fts_ph_ms, 3),
+                        "sqlite_like_phrase_ms": round(like_ph_ms, 3),
+                        "python_scan_phrase_ms": round(fs_ph_ms, 3),
+                        "fts5_rebuild_ms": round(fts_build_ms, 2),
+                        "matched_docs": lp_kw_total,
                     }
 
         await fr.aclose()
@@ -227,38 +342,56 @@ async def _run_pipeline_workload(
         "rss_before_mb": round(rss_before_mb, 2),
         "rss_peak_mb": round(rss_peak_mb, 2),
         "rss_delta_mb": round(rss_peak_mb - rss_before_mb, 2),
+        "reload": reload_stats,
         "search": search_stats,
     }
 
 
-def _benchmark_process_pool_vs_in_process() -> list[dict[str, Any]]:
+def _benchmark_process_pool_vs_in_process(repeats: int = 5) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     with ProcessPoolExecutor(max_workers=2) as pool:
-        # Warm up workers before timing
+        # Warm up worker processes before timing
         list(pool.map(tokenize_batch_worker, [[(1, "warmup message")]]))
         for n in (100, 1000, 10_000):
             items = [(i, f"Payment gateway timeout error retry shard {i}") for i in range(n)]
-            t0 = time.perf_counter()
-            _ = tokenize_batch_worker(items)
-            in_proc_ms = (time.perf_counter() - t0) * 1000.0
-
             chunks = [items[: n // 2], items[n // 2 :]]
-            t1 = time.perf_counter()
-            _ = list(pool.map(tokenize_batch_worker, chunks))
-            pool_ms = (time.perf_counter() - t1) * 1000.0
+
+            in_proc_runs: list[float] = []
+            pool_runs: list[float] = []
+            for _ in range(repeats):
+                t0 = time.perf_counter()
+                _ = tokenize_batch_worker(items)
+                in_proc_runs.append((time.perf_counter() - t0) * 1000.0)
+
+                t1 = time.perf_counter()
+                _ = list(pool.map(tokenize_batch_worker, chunks))
+                pool_runs.append((time.perf_counter() - t1) * 1000.0)
 
             results.append(
                 {
                     "batch_size": n,
-                    "in_process_ms": round(in_proc_ms, 3),
-                    "process_pool_2w_ms": round(pool_ms, 3),
+                    "repeats": repeats,
+                    "in_process_median_ms": round(statistics.median(in_proc_runs), 3),
+                    "in_process_min_ms": round(min(in_proc_runs), 3),
+                    "in_process_max_ms": round(max(in_proc_runs), 3),
+                    "process_pool_2w_median_ms": round(statistics.median(pool_runs), 3),
+                    "process_pool_2w_min_ms": round(min(pool_runs), 3),
+                    "process_pool_2w_max_ms": round(max(pool_runs), 3),
                 }
             )
     return results
 
 
 async def run_all_benchmarks() -> dict[str, Any]:
-    report: dict[str, Any] = {}
+    report: dict[str, Any] = {
+        "methodology": {
+            "ingestion_skips_http": True,
+            "redis_implementation": "FakeRedis (in-process)",
+            "full_scan_baseline": (
+                "Python loop (repository.full_scan_search) plus SQL LIKE and FTS5"
+            ),
+        }
+    }
 
     print("1/3 Benchmarking single-worker vs multi-worker & batch sizes (10,000 events)...")
     worker_batch_results = []
@@ -270,7 +403,7 @@ async def run_all_benchmarks() -> dict[str, Any]:
         print(" ", res)
     report["worker_and_batch_matrix_10k"] = worker_batch_results
 
-    print("2/3 Benchmarking scale & search (10k, 100k, 500k events)...")
+    print("2/3 Benchmarking scale, reload, FTS5, LIKE, & search (10k, 100k, 500k events)...")
     scale_results = []
     for vol in (10_000, 100_000, 500_000):
         res = await _run_pipeline_workload(
@@ -285,8 +418,8 @@ async def run_all_benchmarks() -> dict[str, Any]:
         print(" ", res)
     report["scale_and_search"] = scale_results
 
-    print("3/3 Benchmarking in-process vs ProcessPoolExecutor tokenization...")
-    report["tokenization_concurrency"] = _benchmark_process_pool_vs_in_process()
+    print("3/3 Benchmarking in-process vs ProcessPoolExecutor tokenization (5 repeats)...")
+    report["tokenization_concurrency"] = _benchmark_process_pool_vs_in_process(repeats=5)
     print(" ", report["tokenization_concurrency"])
     return report
 

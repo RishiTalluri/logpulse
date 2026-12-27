@@ -44,7 +44,9 @@ class PipelineManager:
         self._stop_event = asyncio.Event()
         self._worker_tasks: dict[int, asyncio.Task[None]] = {}
         self._retry_tasks: set[asyncio.Task[None]] = set()
+        self._scheduled_retry_doc_ids: set[int] = set()
         self._recovery_task: asyncio.Task[None] | None = None
+        self._retry_poller_task: asyncio.Task[None] | None = None
         self._process_pool: ProcessPoolExecutor | None = None
         self._next_worker_id = 0
         self._running = False
@@ -89,7 +91,14 @@ class PipelineManager:
 
         # Recover any PENDING / PROCESSING / due RETRYING events left from a prior crash.
         recovered = await self.recover_pending_events()
+        self._retry_poller_task = asyncio.create_task(
+            self._due_retry_poller_loop(), name="log-due-retry-poller"
+        )
         return loaded_docs, recovered
+
+    def is_doc_active(self, doc_id: int) -> bool:
+        """Return True if `doc_id` is queued, in-flight in a worker, or waiting on retry."""
+        return self.queue.is_doc_active(doc_id) or (doc_id in self._scheduled_retry_doc_ids)
 
     def _spawn_worker(self) -> None:
         wid = self._next_worker_id
@@ -130,6 +139,8 @@ class PipelineManager:
         """Schedule an exponential-backoff retry task for a failed QueueItem."""
         if not self._running or self._stop_event.is_set():
             return
+        if item.doc_id is not None:
+            self._scheduled_retry_doc_ids.add(item.doc_id)
 
         async def _delayed_requeue() -> None:
             try:
@@ -144,10 +155,49 @@ class PipelineManager:
                     )
             except asyncio.CancelledError:
                 return
+            finally:
+                if item.doc_id is not None:
+                    self._scheduled_retry_doc_ids.discard(item.doc_id)
 
         t = asyncio.create_task(_delayed_requeue())
         self._retry_tasks.add(t)
         t.add_done_callback(self._retry_tasks.discard)
+
+    async def recover_due_retries(self) -> int:
+        """Enqueue due RETRYING logs that are not already waiting or being processed."""
+        if not self._running or self._stop_event.is_set():
+            return 0
+        try:
+            rows = await self.repository.get_due_retries_for_recovery(limit=500)
+        except Exception as exc:
+            logger.debug("Periodic due-retry poll skipped (%s)", exc)
+            return 0
+
+        enqueued = 0
+        for row in rows:
+            if self._stop_event.is_set():
+                break
+            doc_id = int(row["id"])
+            if self.is_doc_active(doc_id):
+                continue
+            item = self._db_row_to_queue_item(row)
+            if not await self.queue.enqueue_direct(item, timeout_seconds=0.1):
+                break
+            enqueued += 1
+        return enqueued
+
+    async def _due_retry_poller_loop(self) -> None:
+        interval = max(0.02, self.settings.retry_poll_interval_seconds)
+        while self._running and not self._stop_event.is_set():
+            try:
+                await asyncio.sleep(interval)
+                if not self._running or self._stop_event.is_set():
+                    break
+                await self.recover_due_retries()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.debug("Due retry poller error: %s", exc)
 
     async def recover_pending_events(self) -> int:
         """Load unprocessed events from SQLite and enqueue them respectfully of queue bounds."""
@@ -159,6 +209,8 @@ class PipelineManager:
         if len(items) <= self.queue.maxsize // 2:
             enqueued = 0
             for item in items:
+                if item.doc_id is not None and self.is_doc_active(item.doc_id):
+                    continue
                 if await self.queue.enqueue_direct(item, timeout_seconds=0.5):
                     enqueued += 1
             return enqueued
@@ -168,6 +220,8 @@ class PipelineManager:
             for item in items:
                 if self._stop_event.is_set():
                     break
+                if item.doc_id is not None and self.is_doc_active(item.doc_id):
+                    continue
                 while not self._stop_event.is_set():
                     if await self.queue.enqueue_direct(item, timeout_seconds=0.2):
                         break
@@ -236,6 +290,10 @@ class PipelineManager:
     async def stop(self) -> None:
         """Gracefully drain active queue items, flush DLQ, and shut down workers/pools."""
         self._running = False
+        if self._retry_poller_task is not None and not self._retry_poller_task.done():
+            self._retry_poller_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._retry_poller_task
         if self._recovery_task is not None and not self._recovery_task.done():
             self._recovery_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
